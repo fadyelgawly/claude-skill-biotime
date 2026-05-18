@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+"""biotime — CLI for querying and auditing a ZKBio Time (BioTime 8.x) server.
+
+Reads config from $BIOTIME_CONFIG or ~/.config/biotime/config.yaml, or env vars
+BIOTIME_URL / BIOTIME_USERNAME / BIOTIME_PASSWORD.
+
+JWT tokens are cached at ~/.cache/biotime/token.json with expiry checking.
+
+Output: JSON to stdout by default; --table for human-readable; --csv for export.
+List commands paginate one page by default; --all walks all pages.
+
+See SKILL.md and reference/API_REFERENCE.md for the full endpoint catalog.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+import requests
+
+CONFIG_PATHS = [
+    os.environ.get("BIOTIME_CONFIG"),
+    str(Path.home() / ".config" / "biotime" / "config.yaml"),
+    str(Path.home() / ".biotime" / "config.yaml"),
+]
+TOKEN_CACHE = Path.home() / ".cache" / "biotime" / "token.json"
+DEFAULT_TIMEOUT = 180  # cold starts + heavy report endpoints can take 90-180s
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 1000
+
+
+# ---------------------------------------------------------------------------
+# Config + token cache
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    cfg = {
+        "url": os.environ.get("BIOTIME_URL"),
+        "username": os.environ.get("BIOTIME_USERNAME"),
+        "password": os.environ.get("BIOTIME_PASSWORD"),
+        "timeout": int(os.environ.get("BIOTIME_TIMEOUT", DEFAULT_TIMEOUT)),
+    }
+    for path in CONFIG_PATHS:
+        if path and Path(path).exists():
+            try:
+                import yaml  # type: ignore
+                with open(path) as f:
+                    file_cfg = yaml.safe_load(f) or {}
+            except ImportError:
+                with open(path) as f:
+                    file_cfg = json.load(f)
+            for k, v in file_cfg.items():
+                if cfg.get(k) is None:
+                    cfg[k] = v
+            break
+    if not cfg.get("url"):
+        die("No BioTime URL configured. Set BIOTIME_URL or create ~/.config/biotime/config.yaml")
+    cfg["url"] = cfg["url"].rstrip("/")
+    return cfg
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"biotime: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def jwt_exp(token: str) -> int | None:
+    """Return token expiry epoch seconds, or None if unparseable."""
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        # base64url decode the payload (add padding)
+        import base64
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        return int(data.get("exp", 0)) or None
+    except Exception:
+        return None
+
+
+def get_token(cfg: dict, force_refresh: bool = False) -> str:
+    """Return a valid JWT, refreshing if expired or near-expiry."""
+    if not force_refresh and TOKEN_CACHE.exists():
+        try:
+            cached = json.loads(TOKEN_CACHE.read_text())
+            if cached.get("url") == cfg["url"] and cached.get("username") == cfg.get("username"):
+                exp = jwt_exp(cached["token"])
+                # refresh if <2h left
+                if exp and exp > time.time() + 7200:
+                    return cached["token"]
+        except Exception:
+            pass
+    if not cfg.get("username") or not cfg.get("password"):
+        die("Auth required but no username/password configured.")
+    r = requests.post(
+        f"{cfg['url']}/jwt-api-token-auth/",
+        json={"username": cfg["username"], "password": cfg["password"]},
+        timeout=cfg.get("timeout", DEFAULT_TIMEOUT),
+    )
+    if r.status_code != 200:
+        die(f"auth failed ({r.status_code}): {r.text[:300]}")
+    token = r.json().get("token")
+    if not token:
+        die(f"auth response had no token: {r.text[:300]}")
+    TOKEN_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    TOKEN_CACHE.write_text(json.dumps({
+        "url": cfg["url"],
+        "username": cfg.get("username"),
+        "token": token,
+        "obtained_at": int(time.time()),
+    }))
+    try:
+        TOKEN_CACHE.chmod(0o600)
+    except Exception:
+        pass
+    return token
+
+
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
+
+class Client:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.session = requests.Session()
+        self._token: str | None = None
+
+    def _headers(self) -> dict:
+        if not self._token:
+            self._token = get_token(self.cfg)
+        return {
+            "Authorization": f"JWT {self._token}",
+            "Accept": "application/json",
+        }
+
+    def request(self, method: str, path: str, *, params=None, json_body=None) -> requests.Response:
+        url = path if path.startswith("http") else f"{self.cfg['url']}{path}"
+        for attempt in range(2):
+            r = self.session.request(
+                method,
+                url,
+                headers=self._headers(),
+                params=params,
+                json=json_body,
+                timeout=self.cfg.get("timeout", DEFAULT_TIMEOUT),
+            )
+            if r.status_code == 401 and attempt == 0:
+                self._token = get_token(self.cfg, force_refresh=True)
+                continue
+            return r
+        return r  # type: ignore[return-value]
+
+    def get(self, path: str, **kw) -> requests.Response:
+        return self.request("GET", path, **kw)
+
+    def list_pages(self, path: str, params: dict | None = None) -> Iterator[dict]:
+        """Yield rows from a paginated list endpoint until exhausted."""
+        params = dict(params or {})
+        params.setdefault("page_size", MAX_PAGE_SIZE)
+        url = path
+        while True:
+            r = self.get(url, params=params if url == path else None)
+            if r.status_code != 200:
+                die(f"{r.status_code} on {url}: {r.text[:300]}")
+            body = r.json()
+            for row in body.get("data") or []:
+                yield row
+            url = body.get("next")
+            if not url:
+                return
+            params = None  # next URL already contains them
+
+
+# ---------------------------------------------------------------------------
+# Output formatting
+# ---------------------------------------------------------------------------
+
+def emit(data: Any, fmt: str = "json", fields: list[str] | None = None) -> None:
+    if fmt == "json":
+        json.dump(data, sys.stdout, ensure_ascii=False, indent=2, default=str)
+        sys.stdout.write("\n")
+    elif fmt == "jsonl":
+        rows = data if isinstance(data, list) else [data]
+        for row in rows:
+            json.dump(row, sys.stdout, ensure_ascii=False, default=str)
+            sys.stdout.write("\n")
+    elif fmt == "csv":
+        rows = data if isinstance(data, list) else [data]
+        if not rows:
+            return
+        keys = fields or sorted({k for row in rows for k in flatten(row).keys()})
+        w = csv.DictWriter(sys.stdout, fieldnames=keys, extrasaction="ignore")
+        w.writeheader()
+        for row in rows:
+            w.writerow({k: stringify(flatten(row).get(k)) for k in keys})
+    elif fmt == "table":
+        rows = data if isinstance(data, list) else [data]
+        print_table(rows, fields=fields)
+    else:
+        die(f"unknown format: {fmt}")
+
+
+def flatten(obj: Any, prefix: str = "") -> dict:
+    """Flatten nested dicts with dot-paths. Lists become JSON strings."""
+    out: dict = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                out.update(flatten(v, key))
+            else:
+                out[key] = v
+    else:
+        out[prefix or "value"] = obj
+    return out
+
+
+def stringify(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
+
+
+def print_table(rows: list[dict], fields: list[str] | None = None) -> None:
+    if not rows:
+        print("(no rows)")
+        return
+    flat = [flatten(r) for r in rows]
+    keys = fields or list(dict.fromkeys(k for r in flat for k in r.keys()))[:8]
+    widths = {k: max(len(k), *(len(stringify(r.get(k))[:40]) for r in flat)) for k in keys}
+    header = "  ".join(k.ljust(widths[k]) for k in keys)
+    print(header)
+    print("  ".join("-" * widths[k] for k in keys))
+    for r in flat:
+        print("  ".join(stringify(r.get(k))[:40].ljust(widths[k]) for k in keys))
+
+
+# ---------------------------------------------------------------------------
+# Generic list / get / count / raw
+# ---------------------------------------------------------------------------
+
+# Resource shortcuts → path
+RESOURCES = {
+    "employees": "/personnel/api/employees/",
+    "departments": "/personnel/api/departments/",
+    "areas": "/personnel/api/areas/",
+    "positions": "/personnel/api/positions/",
+    "resigns": "/personnel/api/resigns/",
+    "terminals": "/iclock/api/terminals/",
+    "transactions": "/iclock/api/transactions/",
+    "leaves": "/att/api/leaves/",
+    "overtimes": "/att/api/overtimes/",
+    "manuallogs": "/att/api/manuallogs/",
+    "webpunches": "/att/api/webpunches/",
+    "holidays": "/att/api/holidays/",
+    "attschedules": "/att/api/attschedules/",
+    "attshifts": "/att/api/attshifts/",
+    "trainings": "/att/api/trainings/",
+    "system-settings": "/base/api/systemSettings/",
+    "device-status": "/base/api/deviceStatus/",
+    "daily-present": "/base/api/dailyPresent/",
+    "daily-absent": "/base/api/dailyAbsent/",
+}
+
+
+def parse_filter_args(extras: list[str]) -> dict:
+    """Turn ['key=val', 'key2=val2'] into a dict."""
+    params: dict[str, str] = {}
+    for item in extras:
+        if "=" not in item:
+            die(f"filter must be key=value, got: {item}")
+        k, v = item.split("=", 1)
+        params[k] = v
+    return params
+
+
+def resolve_resource(name: str) -> str:
+    if name in RESOURCES:
+        return RESOURCES[name]
+    if name.startswith("/"):
+        return name
+    die(f"unknown resource '{name}'. Known: {', '.join(sorted(RESOURCES))} or pass a /path/")
+    return ""  # unreachable
+
+
+def cmd_list(client: Client, args) -> None:
+    path = resolve_resource(args.resource)
+    params = parse_filter_args(args.filter)
+    if args.search:
+        params["search"] = args.search
+    if args.ordering:
+        params["ordering"] = args.ordering
+    if args.page:
+        params["page"] = args.page
+    params.setdefault("page_size", args.page_size)
+
+    if args.all:
+        rows = list(client.list_pages(path, params))
+        if args.limit:
+            rows = rows[: args.limit]
+        emit(rows, args.format, fields=args.fields.split(",") if args.fields else None)
+    else:
+        r = client.get(path, params=params)
+        if r.status_code != 200:
+            die(f"{r.status_code}: {r.text[:300]}")
+        body = r.json()
+        if args.format == "json" and not args.fields:
+            emit(body, "json")
+        else:
+            emit(body.get("data") or [], args.format,
+                 fields=args.fields.split(",") if args.fields else None)
+
+
+def cmd_get(client: Client, args) -> None:
+    path = resolve_resource(args.resource).rstrip("/") + f"/{args.id}/"
+    r = client.get(path)
+    if r.status_code != 200:
+        die(f"{r.status_code}: {r.text[:300]}")
+    emit(r.json(), args.format, fields=args.fields.split(",") if args.fields else None)
+
+
+def cmd_count(client: Client, args) -> None:
+    path = resolve_resource(args.resource)
+    params = parse_filter_args(args.filter)
+    params["page_size"] = 1
+    r = client.get(path, params=params)
+    if r.status_code != 200:
+        die(f"{r.status_code}: {r.text[:300]}")
+    print(r.json().get("count", 0))
+
+
+def cmd_raw(client: Client, args) -> None:
+    method = args.method.upper()
+    path = args.path
+    params = parse_filter_args(args.param) if args.param else None
+    body = None
+    if args.data:
+        body = json.loads(args.data)
+    elif args.data_file:
+        body = json.loads(Path(args.data_file).read_text())
+    r = client.request(method, path, params=params, json_body=body)
+    out = {"status": r.status_code, "headers": dict(r.headers)}
+    try:
+        out["body"] = r.json()
+    except ValueError:
+        out["body"] = r.text
+    emit(out, args.format)
+
+
+def cmd_resources(client: Client, args) -> None:
+    """Discover resources by walking known root catalogs."""
+    roots = ["/personnel/api/", "/iclock/api/", "/att/api/", "/staff/api/", "/base/api/"]
+    out = {}
+    for root in roots:
+        r = client.get(root)
+        if r.status_code == 200:
+            try:
+                out[root] = r.json()
+            except Exception:
+                out[root] = {"_status": r.status_code, "_body_preview": r.text[:200]}
+        else:
+            out[root] = {"_status": r.status_code}
+    emit(out, args.format)
+
+
+def cmd_login(client: Client, args) -> None:
+    # Force-refresh the cached token.
+    cfg = client.cfg
+    token = get_token(cfg, force_refresh=True)
+    exp = jwt_exp(token)
+    print(json.dumps({
+        "ok": True,
+        "username": cfg.get("username"),
+        "url": cfg["url"],
+        "token_cache": str(TOKEN_CACHE),
+        "expires_at": datetime.fromtimestamp(exp, tz=timezone.utc).isoformat() if exp else None,
+    }, indent=2))
+
+
+def cmd_status(client: Client, args) -> None:
+    info = {
+        "url": client.cfg["url"],
+        "username": client.cfg.get("username"),
+        "config_loaded_from": next((p for p in CONFIG_PATHS if p and Path(p).exists()), None),
+        "token_cache_path": str(TOKEN_CACHE),
+        "token_cached": TOKEN_CACHE.exists(),
+    }
+    if TOKEN_CACHE.exists():
+        try:
+            cached = json.loads(TOKEN_CACHE.read_text())
+            exp = jwt_exp(cached["token"])
+            info["token_expires_at"] = (
+                datetime.fromtimestamp(exp, tz=timezone.utc).isoformat() if exp else None
+            )
+            info["token_seconds_remaining"] = max(0, exp - int(time.time())) if exp else None
+        except Exception as e:
+            info["token_cache_error"] = str(e)
+    print(json.dumps(info, indent=2))
+
+
+def cmd_logout(client: Client, args) -> None:
+    if TOKEN_CACHE.exists():
+        TOKEN_CACHE.unlink()
+        print(f"removed {TOKEN_CACHE}")
+    else:
+        print("no cached token")
+
+
+# ---------------------------------------------------------------------------
+# Audit commands
+# ---------------------------------------------------------------------------
+
+def _parse_dt(s: str) -> datetime:
+    s = s.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    die(f"unparseable datetime: {s!r}. Use YYYY-MM-DD or 'YYYY-MM-DD HH:MM:SS'.")
+    return datetime.now()  # unreachable
+
+
+def _date_window(args) -> tuple[datetime, datetime]:
+    if args.start and args.end:
+        return _parse_dt(args.start), _parse_dt(args.end + " 23:59:59" if len(args.end) == 10 else args.end)
+    if args.date:
+        d = _parse_dt(args.date)
+        return d, d.replace(hour=23, minute=59, second=59)
+    if args.days:
+        end = datetime.now().replace(microsecond=0)
+        return end - timedelta(days=args.days), end
+    if args.month:
+        d = _parse_dt(args.month + "-01" if len(args.month) == 7 else args.month)
+        if d.month == 12:
+            end = d.replace(year=d.year + 1, month=1, day=1) - timedelta(seconds=1)
+        else:
+            end = d.replace(month=d.month + 1, day=1) - timedelta(seconds=1)
+        return d, end
+    # default: today
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return today, today.replace(hour=23, minute=59, second=59)
+
+
+def _fetch_transactions(client: Client, start: datetime, end: datetime,
+                        emp_code: str | None = None,
+                        terminal_sn: str | None = None) -> list[dict]:
+    params = {
+        "start_time": start.strftime("%Y-%m-%d %H:%M:%S"),
+        "end_time": end.strftime("%Y-%m-%d %H:%M:%S"),
+        "page_size": MAX_PAGE_SIZE,
+        "ordering": "punch_time",
+    }
+    if emp_code:
+        params["emp_code"] = emp_code
+    if terminal_sn:
+        params["terminal_sn"] = terminal_sn
+    return list(client.list_pages("/iclock/api/transactions/", params))
+
+
+def cmd_audit_overview(client: Client, args) -> None:
+    """High-level system snapshot."""
+    def cnt(path: str, params: dict | None = None) -> int:
+        r = client.get(path, params={**(params or {}), "page_size": 1})
+        return r.json().get("count", -1) if r.status_code == 200 else -1
+
+    today_start, today_end = _date_window(argparse.Namespace(
+        start=None, end=None, date=None, days=None,
+        month=datetime.now().strftime("%Y-%m"),
+    ))
+    last7_start = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d 00:00:00")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    snapshot = {
+        "as_of": now_str,
+        "url": client.cfg["url"],
+        "counts": {
+            "employees": cnt("/personnel/api/employees/"),
+            "departments": cnt("/personnel/api/departments/"),
+            "areas": cnt("/personnel/api/areas/"),
+            "positions": cnt("/personnel/api/positions/"),
+            "terminals": cnt("/iclock/api/terminals/"),
+            "transactions_total": cnt("/iclock/api/transactions/"),
+            "transactions_last7d": cnt("/iclock/api/transactions/", {"start_time": last7_start, "end_time": now_str}),
+            "transactions_thismonth": cnt("/iclock/api/transactions/", {
+                "start_time": today_start.strftime("%Y-%m-%d 00:00:00"),
+                "end_time": today_end.strftime("%Y-%m-%d 23:59:59"),
+            }),
+            "resigns": cnt("/personnel/api/resigns/"),
+            "leaves_total": cnt("/att/api/leaves/"),
+            "manuallogs_total": cnt("/att/api/manuallogs/"),
+            "overtimes_total": cnt("/att/api/overtimes/"),
+            "holidays_total": cnt("/att/api/holidays/"),
+        },
+    }
+    # terminal health summary
+    r = client.get("/iclock/api/terminals/", params={"page_size": MAX_PAGE_SIZE})
+    if r.status_code == 200:
+        terms = r.json().get("data") or []
+        stale_thresh = datetime.now() - timedelta(hours=1)
+        offline = []
+        online = []
+        for t in terms:
+            la_raw = t.get("last_activity")
+            la = None
+            if la_raw:
+                try:
+                    la = datetime.strptime(la_raw, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    la = None
+            entry = {
+                "sn": t.get("sn"),
+                "alias": t.get("alias"),
+                "ip": t.get("ip_address"),
+                "state": t.get("state"),
+                "last_activity": la_raw,
+                "stale": bool(la and la < stale_thresh),
+            }
+            (offline if (t.get("state") != "1" or entry["stale"]) else online).append(entry)
+        snapshot["terminals"] = {
+            "total": len(terms),
+            "online": len(online),
+            "offline_or_stale": len(offline),
+            "details": online + offline,
+        }
+    emit(snapshot, args.format)
+
+
+def cmd_audit_device_health(client: Client, args) -> None:
+    r = client.get("/iclock/api/terminals/", params={"page_size": MAX_PAGE_SIZE})
+    if r.status_code != 200:
+        die(f"{r.status_code}: {r.text[:300]}")
+    terms = r.json().get("data") or []
+    now = datetime.now()
+    stale_thresh = now - timedelta(minutes=args.stale_minutes)
+    out = []
+    for t in terms:
+        la_raw = t.get("last_activity")
+        try:
+            la = datetime.strptime(la_raw, "%Y-%m-%d %H:%M:%S") if la_raw else None
+        except ValueError:
+            la = None
+        stale = bool(la and la < stale_thresh)
+        out.append({
+            "sn": t.get("sn"),
+            "alias": t.get("alias"),
+            "ip_address": t.get("ip_address"),
+            "state": t.get("state"),
+            "state_ok": t.get("state") == "1",
+            "last_activity": la_raw,
+            "minutes_since_activity": int((now - la).total_seconds() / 60) if la else None,
+            "stale": stale,
+            "healthy": (t.get("state") == "1") and not stale,
+            "user_count": t.get("user_count"),
+            "fp_count": t.get("fp_count"),
+            "face_count": t.get("face_count"),
+            "transaction_count": t.get("transaction_count"),
+        })
+    emit(out, args.format)
+
+
+def cmd_audit_no_punches(client: Client, args) -> None:
+    """List employees who did NOT punch in the given window."""
+    start, end = _date_window(args)
+    # all active employees
+    emps = list(client.list_pages("/personnel/api/employees/", {"page_size": MAX_PAGE_SIZE}))
+    punches = _fetch_transactions(client, start, end)
+    punched = {p.get("emp_code") for p in punches if p.get("emp_code")}
+    missing = []
+    for e in emps:
+        if e.get("emp_code") not in punched and (e.get("attemployee") or {}).get("enable_attendance", True):
+            missing.append({
+                "emp_code": e.get("emp_code"),
+                "name": e.get("full_name") or e.get("format_name"),
+                "department": (e.get("department") or {}).get("dept_name"),
+                "hire_date": e.get("hire_date"),
+                "app_status": e.get("app_status"),
+            })
+    emit({
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "employees_active": sum(1 for e in emps if (e.get("attemployee") or {}).get("enable_attendance", True)),
+        "missing_count": len(missing),
+        "missing": missing,
+    }, args.format)
+
+
+def cmd_audit_incomplete_days(client: Client, args) -> None:
+    """Find (emp_code, date) with only a check-in or only a check-out."""
+    start, end = _date_window(args)
+    punches = _fetch_transactions(client, start, end, emp_code=args.emp_code)
+    by_day: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for p in punches:
+        pt = p.get("punch_time", "")
+        d = pt[:10]
+        if not d:
+            continue
+        by_day[(p.get("emp_code"), d)].append(p)
+    incomplete = []
+    for (emp_code, day), ps in sorted(by_day.items()):
+        states = {p.get("punch_state") for p in ps}
+        has_in = "0" in states
+        has_out = "1" in states
+        if has_in != has_out:
+            ps_sorted = sorted(ps, key=lambda x: x.get("punch_time") or "")
+            incomplete.append({
+                "emp_code": emp_code,
+                "name": (ps[0].get("first_name") or "") + " " + (ps[0].get("last_name") or ""),
+                "date": day,
+                "has_check_in": has_in,
+                "has_check_out": has_out,
+                "punches": [{"time": p.get("punch_time"), "state": p.get("punch_state_display")} for p in ps_sorted],
+            })
+    emit({
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "days_with_punches": len(by_day),
+        "incomplete_count": len(incomplete),
+        "incomplete": incomplete,
+    }, args.format)
+
+
+def cmd_audit_duplicates(client: Client, args) -> None:
+    """Find punch pairs within N seconds for the same employee."""
+    start, end = _date_window(args)
+    punches = _fetch_transactions(client, start, end, emp_code=args.emp_code)
+    by_emp: dict[str, list[dict]] = defaultdict(list)
+    for p in punches:
+        by_emp[p.get("emp_code")].append(p)
+    dupes = []
+    for emp_code, ps in by_emp.items():
+        ps = sorted(ps, key=lambda x: x.get("punch_time") or "")
+        for i in range(1, len(ps)):
+            try:
+                t1 = datetime.strptime(ps[i - 1]["punch_time"], "%Y-%m-%d %H:%M:%S")
+                t2 = datetime.strptime(ps[i]["punch_time"], "%Y-%m-%d %H:%M:%S")
+            except (KeyError, ValueError):
+                continue
+            gap = (t2 - t1).total_seconds()
+            if 0 <= gap <= args.window_seconds:
+                dupes.append({
+                    "emp_code": emp_code,
+                    "name": (ps[i].get("first_name") or "") + " " + (ps[i].get("last_name") or ""),
+                    "gap_seconds": int(gap),
+                    "first": {"time": ps[i - 1]["punch_time"], "state": ps[i - 1].get("punch_state_display"), "terminal": ps[i - 1].get("terminal_sn")},
+                    "second": {"time": ps[i]["punch_time"], "state": ps[i].get("punch_state_display"), "terminal": ps[i].get("terminal_sn")},
+                })
+    emit({
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "threshold_seconds": args.window_seconds,
+        "duplicate_pair_count": len(dupes),
+        "duplicates": dupes,
+    }, args.format)
+
+
+def cmd_audit_summary(client: Client, args) -> None:
+    """Per-employee punch counts in window, with first/last and active days."""
+    start, end = _date_window(args)
+    punches = _fetch_transactions(client, start, end, emp_code=args.emp_code)
+    by_emp: dict[str, list[dict]] = defaultdict(list)
+    for p in punches:
+        by_emp[p.get("emp_code")].append(p)
+    summary = []
+    for emp_code, ps in by_emp.items():
+        ps_sorted = sorted(ps, key=lambda x: x.get("punch_time") or "")
+        days = {(p.get("punch_time") or "")[:10] for p in ps}
+        ins = sum(1 for p in ps if p.get("punch_state") == "0")
+        outs = sum(1 for p in ps if p.get("punch_state") == "1")
+        summary.append({
+            "emp_code": emp_code,
+            "name": (ps[0].get("first_name") or "") + " " + (ps[0].get("last_name") or ""),
+            "department": ps[0].get("department"),
+            "punch_count": len(ps),
+            "check_ins": ins,
+            "check_outs": outs,
+            "other_punches": len(ps) - ins - outs,
+            "active_days": len(days),
+            "first_punch": ps_sorted[0].get("punch_time"),
+            "last_punch": ps_sorted[-1].get("punch_time"),
+            "terminals_used": sorted({p.get("terminal_sn") for p in ps if p.get("terminal_sn")}),
+        })
+    summary.sort(key=lambda x: -x["punch_count"])
+    emit({
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "employees_with_punches": len(summary),
+        "total_punches": sum(s["punch_count"] for s in summary),
+        "summary": summary,
+    }, args.format)
+
+
+def cmd_audit_employee(client: Client, args) -> None:
+    """Deep audit for one employee in the window."""
+    start, end = _date_window(args)
+    if not args.emp_code:
+        die("--emp-code is required for `audit employee`")
+    # find employee
+    r = client.get("/personnel/api/employees/", params={"emp_code": args.emp_code, "page_size": 5})
+    if r.status_code != 200:
+        die(f"{r.status_code}: {r.text[:300]}")
+    emps = r.json().get("data") or []
+    if not emps:
+        die(f"no employee with emp_code={args.emp_code}")
+    emp = emps[0]
+    punches = _fetch_transactions(client, start, end, emp_code=args.emp_code)
+    by_day: dict[str, list[dict]] = defaultdict(list)
+    for p in punches:
+        by_day[(p.get("punch_time") or "")[:10]].append(p)
+    days = []
+    for day in sorted(by_day):
+        ps = sorted(by_day[day], key=lambda x: x.get("punch_time") or "")
+        states = [p.get("punch_state") for p in ps]
+        first_in = next((p.get("punch_time") for p in ps if p.get("punch_state") == "0"), None)
+        last_out = next((p.get("punch_time") for p in reversed(ps) if p.get("punch_state") == "1"), None)
+        days.append({
+            "date": day,
+            "punches": [{"time": p.get("punch_time"), "state": p.get("punch_state_display"), "terminal": p.get("terminal_sn") or p.get("terminal_alias")} for p in ps],
+            "first_in": first_in,
+            "last_out": last_out,
+            "has_in_and_out": "0" in states and "1" in states,
+        })
+    emit({
+        "employee": {
+            "id": emp.get("id"),
+            "emp_code": emp.get("emp_code"),
+            "name": emp.get("full_name"),
+            "department": (emp.get("department") or {}).get("dept_name"),
+            "hire_date": emp.get("hire_date"),
+            "app_status": emp.get("app_status"),
+            "enable_attendance": (emp.get("attemployee") or {}).get("enable_attendance"),
+        },
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "punch_count": len(punches),
+        "active_days": len(by_day),
+        "days": days,
+    }, args.format)
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+
+def cmd_export(client: Client, args) -> None:
+    """Bulk export a resource with full pagination."""
+    path = resolve_resource(args.resource)
+    params = parse_filter_args(args.filter)
+    rows = list(client.list_pages(path, params))
+    if args.out:
+        with open(args.out, "w", newline="", encoding="utf-8") as f:
+            if args.format == "jsonl":
+                for row in rows:
+                    f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+            elif args.format == "csv":
+                if rows:
+                    keys = sorted({k for row in rows for k in flatten(row).keys()})
+                    w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
+                    w.writeheader()
+                    for row in rows:
+                        w.writerow({k: stringify(flatten(row).get(k)) for k in keys})
+            else:  # json
+                json.dump(rows, f, ensure_ascii=False, indent=2, default=str)
+        print(f"wrote {len(rows)} rows to {args.out}")
+    else:
+        emit(rows, args.format)
+
+
+# ---------------------------------------------------------------------------
+# CLI wiring
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="biotime",
+        description="Query and audit a ZKBio Time (BioTime 8.x) server. See SKILL.md.",
+    )
+    p.add_argument("--format", choices=["json", "jsonl", "table", "csv"], default="json")
+    p.add_argument("--fields", help="comma-separated field list (dot-paths into nested dicts)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # auth
+    sub.add_parser("login", help="Force-refresh the JWT token.").set_defaults(func=cmd_login)
+    sub.add_parser("status", help="Show config + token cache state.").set_defaults(func=cmd_status)
+    sub.add_parser("logout", help="Delete cached token.").set_defaults(func=cmd_logout)
+
+    # discover
+    sub.add_parser("resources", help="List discoverable resource roots.").set_defaults(func=cmd_resources)
+
+    # list / get / count
+    pl = sub.add_parser("list", help="List rows from a resource.")
+    pl.add_argument("resource", help=f"Known shortcut or /path/. Known: {', '.join(sorted(RESOURCES))}")
+    pl.add_argument("--filter", action="append", default=[], metavar="key=value", help="Repeatable")
+    pl.add_argument("--search", help="Pass as ?search=...")
+    pl.add_argument("--ordering", help="Pass as ?ordering=... (prefix - for desc)")
+    pl.add_argument("--page", type=int, help="Page number (1-indexed)")
+    pl.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE)
+    pl.add_argument("--all", action="store_true", help="Walk all pages (returns array of rows)")
+    pl.add_argument("--limit", type=int, help="With --all, stop after this many rows")
+    pl.set_defaults(func=cmd_list)
+
+    pg = sub.add_parser("get", help="Get a single resource by id.")
+    pg.add_argument("resource")
+    pg.add_argument("id")
+    pg.set_defaults(func=cmd_get)
+
+    pc = sub.add_parser("count", help="Return only the total count (cheap).")
+    pc.add_argument("resource")
+    pc.add_argument("--filter", action="append", default=[], metavar="key=value")
+    pc.set_defaults(func=cmd_count)
+
+    # raw
+    pr = sub.add_parser("raw", help="Call any path with any method.")
+    pr.add_argument("method", help="GET, POST, PUT, PATCH, DELETE")
+    pr.add_argument("path", help="e.g. /att/api/leaves/ or /att/api/leaves/{id}/")
+    pr.add_argument("--param", action="append", default=[], metavar="key=value")
+    pr.add_argument("--data", help="JSON body string")
+    pr.add_argument("--data-file", help="Path to JSON body file")
+    pr.set_defaults(func=cmd_raw)
+
+    # export
+    pe = sub.add_parser("export", help="Paginate fully and write to file or stdout.")
+    pe.add_argument("resource")
+    pe.add_argument("--filter", action="append", default=[], metavar="key=value")
+    pe.add_argument("--out", help="Output file (omit for stdout)")
+    pe.set_defaults(func=cmd_export)
+
+    # audit
+    audit = sub.add_parser("audit", help="Higher-level analysis commands.")
+    asub = audit.add_subparsers(dest="audit_cmd", required=True)
+
+    a_over = asub.add_parser("overview", help="System snapshot: counts, terminal health.")
+    a_over.set_defaults(func=cmd_audit_overview)
+
+    a_dev = asub.add_parser("device-health", help="Per-terminal health detail.")
+    a_dev.add_argument("--stale-minutes", type=int, default=60,
+                       help="Mark terminal stale if last_activity older than this (default 60)")
+    a_dev.set_defaults(func=cmd_audit_device_health)
+
+    def add_window_args(p):
+        p.add_argument("--start", help="YYYY-MM-DD or 'YYYY-MM-DD HH:MM:SS'")
+        p.add_argument("--end", help="YYYY-MM-DD or 'YYYY-MM-DD HH:MM:SS'")
+        p.add_argument("--date", help="Single day (YYYY-MM-DD)")
+        p.add_argument("--days", type=int, help="Last N days ending now")
+        p.add_argument("--month", help="YYYY-MM (full calendar month)")
+
+    a_np = asub.add_parser("no-punches", help="Employees with no punches in the window.")
+    add_window_args(a_np)
+    a_np.set_defaults(func=cmd_audit_no_punches)
+
+    a_inc = asub.add_parser("incomplete-days", help="Days with only check-in or only check-out.")
+    add_window_args(a_inc)
+    a_inc.add_argument("--emp-code", help="Restrict to one employee")
+    a_inc.set_defaults(func=cmd_audit_incomplete_days)
+
+    a_dup = asub.add_parser("duplicates", help="Punches within N seconds of each other.")
+    add_window_args(a_dup)
+    a_dup.add_argument("--emp-code")
+    a_dup.add_argument("--window-seconds", type=int, default=60,
+                       help="Threshold for 'duplicate' (default 60s)")
+    a_dup.set_defaults(func=cmd_audit_duplicates)
+
+    a_sum = asub.add_parser("summary", help="Per-employee punch counts + first/last in window.")
+    add_window_args(a_sum)
+    a_sum.add_argument("--emp-code")
+    a_sum.set_defaults(func=cmd_audit_summary)
+
+    a_emp = asub.add_parser("employee", help="Day-by-day punch audit for one employee.")
+    add_window_args(a_emp)
+    a_emp.add_argument("--emp-code", required=True)
+    a_emp.set_defaults(func=cmd_audit_employee)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_config()
+    client = Client(cfg)
+    try:
+        args.func(client, args)
+    except requests.RequestException as e:
+        die(f"network error: {e}")
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,11 @@
+# BioTime CLI config.
+# Copy to ~/.config/biotime/config.yaml and chmod 600.
+# Alternatively, set env vars: BIOTIME_URL, BIOTIME_USERNAME, BIOTIME_PASSWORD.
+# Env vars override the YAML file.
+
+url: https://biotime.example.com  # your ZKBio Time server (http:// or https://)
+username: admin
+password: REPLACE_ME
+
+# Optional: HTTP timeout in seconds. Cold starts and heavy report endpoints can take 90-180s.
+timeout: 180

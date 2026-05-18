@@ -1,0 +1,19 @@
+# Personal config & cache (must never be committed)
+config/config.yaml
+config/config.local.yaml
+*.token
+.cache/
+
+# Working / research artifacts
+.scratch/
+*.pyc
+__pycache__/
+.pytest_cache/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
